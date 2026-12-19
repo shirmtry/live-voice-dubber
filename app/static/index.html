@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="Live Voice Dubber — real-time Windows system audio translator and live voice dubber" />
+  <title>Live Voice Dubber</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    if (window.tailwind) {
+      tailwind.config = {
+        theme: {
+          extend: {
+            fontFamily: {
+              sans: ['Inter', 'ui-sans-serif', 'system-ui', 'Segoe UI', 'Roboto', 'sans-serif'],
+            },
+          },
+        },
+      };
+    }
+  </script>
+  <style>
+    html { color-scheme: dark; }
+    ::-webkit-scrollbar { width: 10px; height: 10px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 9999px; border: 2px solid #09090b; }
+    ::-webkit-scrollbar-thumb:hover { background: #52525b; }
+    .toast-enter { animation: toast-in 0.22s ease-out both; }
+    .toast-leave { animation: toast-out 0.25s ease-in both; }
+    @keyframes toast-in { from { opacity: 0; transform: translateY(10px) scale(0.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
+    @keyframes toast-out { from { opacity: 1; transform: translateY(0); } to { opacity: 0; transform: translateY(8px); } }
+    @media (prefers-reduced-motion: reduce) {
+      .toast-enter, .toast-leave { animation: none; }
+      #subtitleStream { scroll-behavior: auto; }
+    }
+  </style>
+</head>
+<body class="min-h-screen bg-zinc-950 text-zinc-100 antialiased selection:bg-emerald-500/30">
+  <!-- Toasts -->
+  <div id="toastContainer" aria-live="polite" class="pointer-events-none fixed bottom-4 right-4 z-50 flex w-[min(92vw,24rem)] flex-col gap-2"></div>
+
+  <div class="mx-auto flex min-h-screen max-w-5xl flex-col px-4 py-6 sm:px-6 lg:px-8">
+    <!-- ================= Header ================= -->
+    <header class="mb-5 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="flex h-11 w-11 items-center justify-center rounded-2xl bg-emerald-500/15 text-2xl ring-1 ring-emerald-500/30">🎙️</div>
+        <div>
+          <h1 class="text-xl font-semibold tracking-tight text-zinc-50 sm:text-2xl">Live Voice Dubber</h1>
+          <p class="text-xs text-zinc-400 sm:text-sm">Real-time system audio translation &amp; live voice dubbing</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-2">
+        <span id="wsIndicator" class="inline-flex items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-[11px] font-medium text-zinc-400" title="WebSocket connection">
+          <span id="wsDot" class="h-1.5 w-1.5 rounded-full bg-zinc-500"></span>
+          <span id="wsText">WS connecting…</span>
+        </span>
+        <span id="statusPill" role="status" class="inline-flex items-center gap-2 rounded-full border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm font-medium text-zinc-300">
+          <span id="statusDot" class="h-2 w-2 rounded-full bg-zinc-500"></span>
+          <span id="statusText">Idle</span>
+        </span>
+      </div>
+    </header>
+
+    <!-- API key warning (shown when STT/LLM keys are missing) -->
+    <div id="keysBanner" class="mb-4 hidden rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200"></div>
+
+    <main class="flex flex-1 flex-col gap-5">
+      <!-- ================= Control panel ================= -->
+      <section class="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5 shadow-2xl shadow-black/40">
+        <div class="grid grid-cols-1 gap-x-8 gap-y-5 lg:grid-cols-2">
+          <!-- Left column -->
+          <div class="space-y-5">
+            <div class="flex flex-col gap-3 sm:flex-row">
+              <button id="btnStart" type="button" disabled
+                class="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-emerald-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none">
+                <span aria-hidden="true">▶</span> Start dubbing
+              </button>
+              <button id="btnStop" type="button" disabled
+                class="inline-flex items-center justify-center gap-2 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-sm font-semibold text-red-300 transition hover:bg-red-500/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-400 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-red-500/10">
+                <span aria-hidden="true">■</span> Stop
+              </button>
+            </div>
+
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <label class="block">
+                <span class="text-xs font-medium uppercase tracking-wide text-zinc-400">Source Language</span>
+                <select id="selSourceLang" class="mt-1.5 w-full rounded-lg border border-zinc-700 bg-zinc-950/80 px-3 py-2 text-sm text-zinc-100 outline-none transition focus:border-emerald-500/70 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-50"></select>
+              </label>
+              <label class="block">
+                <span class="text-xs font-medium uppercase tracking-wide text-zinc-400">Target Language</span>
+                <select id="selTargetLang" class="mt-1.5 w-full rounded-lg border border-zinc-700 bg-zinc-950/80 px-3 py-2 text-sm text-zinc-100 outline-none transition focus:border-emerald-500/70 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-50"></select>
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <label class="block">
+                <span class="text-xs font-medium uppercase tracking-wide text-zinc-400">Voice</span>
+                <select id="selVoice" class="mt-1.5 w-full rounded-lg border border-zinc-700 bg-zinc-950/80 px-3 py-2 text-sm text-zinc-100 outline-none transition focus:border-emerald-500/70 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-50"></select>
+              </label>
+              <label class="block">
+                <span class="flex items-center justify-between text-xs font-medium uppercase tracking-wide text-zinc-400">
+                  <span>Speed</span>
+                  <span id="lblSpeed" class="rounded-md bg-zinc-800 px-2 py-0.5 font-mono text-xs normal-case text-emerald-300">1.00×</span>
+                </span>
+                <input id="rngSpeed" type="range" min="0.8" max="1.5" step="0.05" value="1" class="mt-3 w-full cursor-pointer accent-emerald-500" aria-label="TTS speed" />
+                <span class="mt-1 flex justify-between text-[10px] text-zinc-500"><span>0.8×</span><span>1.5×</span></span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Right column -->
+          <div class="space-y-4">
+            <div class="flex items-end gap-2">
+              <label class="block flex-1">
+                <span class="text-xs font-medium uppercase tracking-wide text-zinc-400">Capture Device <span class="normal-case text-zinc-500">(WASAPI loopback)</span></span>
+                <select id="selCapture" class="mt-1.5 w-full rounded-lg border border-zinc-700 bg-zinc-950/80 px-3 py-2 text-sm text-zinc-100 outline-none transition focus:border-emerald-500/70 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-50"></select>
+              </label>
+              <button id="btnRefreshDevices" type="button" title="Refresh device list" aria-label="Refresh device list"
+                class="mb-0.5 inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-950/80 text-base text-zinc-300 transition hover:border-zinc-500 hover:text-zinc-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40">⟳</button>
+            </div>
+
+            <label class="block">
+              <span class="text-xs font-medium uppercase tracking-wide text-zinc-400">Playback Device <span class="normal-case text-zinc-500">(TTS output)</span></span>
+              <select id="selPlayback" class="mt-1.5 w-full rounded-lg border border-zinc-700 bg-zinc-950/80 px-3 py-2 text-sm text-zinc-100 outline-none transition focus:border-emerald-500/70 focus:ring-2 focus:ring-emerald-500/20 disabled:opacity-50"></select>
+            </label>
+
+            <div class="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-950/50 p-3">
+              <label class="flex cursor-pointer items-start gap-2.5 text-sm text-zinc-200">
+                <input id="chkDucking" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-emerald-500 disabled:cursor-not-allowed disabled:opacity-40" />
+                <span>
+                  Duck source audio during TTS
+                  <span class="mt-0.5 block text-xs text-zinc-500">Lowers the source app to 20% while TTS plays (needs <code class="rounded bg-zinc-800 px-1 py-0.5 text-[10px] text-zinc-400">DUCKING_MODE=pycaw</code>).</span>
+                </span>
+              </label>
+              <label class="flex cursor-pointer items-start gap-2.5 text-sm text-zinc-200">
+                <input id="chkInterrupt" type="checkbox" checked class="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-emerald-500" />
+                <span>
+                  Interrupt current TTS
+                  <span class="mt-0.5 block text-xs text-zinc-500">New utterances stop the one currently playing. Turn off to queue them sequentially (max 2).</span>
+                </span>
+              </label>
+            </div>
+
+            <!-- Feedback-loop warning (live) -->
+            <div id="feedbackBanner" role="alert" class="hidden rounded-xl border border-red-500/50 bg-red-500/10 px-4 py-3 text-sm font-medium text-red-200"></div>
+            <p id="duckFallbackNote" class="hidden text-xs text-amber-300/90"></p>
+
+            <p id="deviceMessages" class="hidden text-xs leading-relaxed text-amber-300/90"></p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= Subtitle stream ================= -->
+      <section class="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5 shadow-2xl shadow-black/40">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold uppercase tracking-wider text-zinc-400">Live subtitles</h2>
+            <p class="mt-0.5 text-xs text-zinc-500">
+              <span id="statSubtitles" class="font-medium text-zinc-400">0</span> utterances
+              <span class="mx-1 text-zinc-700">·</span>
+              <span id="statErrors" class="font-medium text-zinc-400">0</span> errors
+            </p>
+          </div>
+          <button id="btnJumpLatest" type="button"
+            class="hidden inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40">
+            ↓ Jump to latest
+          </button>
+        </div>
+
+        <div id="subtitleStream" tabindex="0" aria-label="Live subtitles"
+          class="mt-3 max-h-[60vh] min-h-[220px] space-y-2 overflow-y-auto scroll-smooth rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/30">
+          <div id="emptyState" class="flex h-full min-h-[190px] flex-col items-center justify-center px-4 text-center text-sm text-zinc-500">
+            <span class="text-2xl" aria-hidden="true">💬</span>
+            <p class="mt-2 font-medium text-zinc-400">No subtitles yet</p>
+            <p class="mt-1 max-w-md text-xs leading-relaxed">
+              Pick a capture device (WASAPI loopback) and a <span class="text-zinc-300">different</span> playback device, then press
+              <span class="font-medium text-emerald-400">Start dubbing</span>. Play any audio — YouTube, Meet, Zoom, a movie — and translations appear here in real time.
+            </p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ================= Footer ================= -->
+    <footer class="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/40 px-4 py-3">
+      <span class="text-xs uppercase tracking-wide text-zinc-500">Transcript export</span>
+      <div class="flex flex-wrap gap-2">
+        <button id="btnCopyAll" type="button" class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-zinc-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40">Copy all</button>
+        <button id="btnTxt" type="button" class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-zinc-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40" title="Bilingual transcript">Download .txt</button>
+        <button id="btnSrt" type="button" class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-zinc-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40" title="Translated subtitles with timestamps">Download .srt</button>
+        <button id="btnJson" type="button" class="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-zinc-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40" title="Full metadata">Download .json</button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
