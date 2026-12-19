@@ -138,11 +138,11 @@ Copy `.env.example` to `.env` and fill in the keys. `.env` is git-ignored â€�
 
 ```dotenv
 STT_BASE_URL=https://api.groq.com/openai/v1
-STT_API_KEY=gsk_...
+STT_API_KEY=your_groq_api_key
 STT_MODEL=whisper-large-v3-turbo
 
 LLM_BASE_URL=https://api.groq.com/openai/v1
-LLM_API_KEY=gsk_...
+LLM_API_KEY=your_groq_api_key
 LLM_MODEL=llama-3.3-70b-versatile
 ```
 
