@@ -14,11 +14,20 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from app.constants import FAKE_CAPTURE_INDEX, FAKE_CAPTURE_NAME
+from app.constants import (
+    FAKE_CAPTURE_INDEX,
+    FAKE_CAPTURE_NAME,
+    HEADSET_PATTERN,
+    VIRTUAL_CABLE_CAPTURE_PATTERN,
+    VIRTUAL_CABLE_PLAYBACK_PATTERN,
+)
 
 log = logging.getLogger(__name__)
 
 _LOOPBACK_SUFFIX_RE = re.compile(r"\s*(?:\[loopback\]|\(loopback\))\s*$", re.IGNORECASE)
+_CABLE_CAPTURE_RE = re.compile(VIRTUAL_CABLE_CAPTURE_PATTERN, re.IGNORECASE)
+_CABLE_PLAYBACK_RE = re.compile(VIRTUAL_CABLE_PLAYBACK_PATTERN, re.IGNORECASE)
+_HEADSET_RE = re.compile(HEADSET_PATTERN, re.IGNORECASE)
 
 
 def normalize_device_name(name: str | None) -> str:
@@ -29,13 +38,36 @@ def normalize_device_name(name: str | None) -> str:
     return text
 
 
+def is_virtual_cable_capture(name: str | None) -> bool:
+    """True for capture endpoints of a virtual audio cable (CABLE Output / VB-Audio)."""
+    return bool(name) and bool(_CABLE_CAPTURE_RE.search(str(name)))
+
+
+def is_virtual_cable_playback(name: str | None) -> bool:
+    """True for playback endpoints of a virtual audio cable (CABLE Input / VB-Audio)."""
+    return bool(name) and bool(_CABLE_PLAYBACK_RE.search(str(name)))
+
+
+def is_headphones_name(name: str | None) -> bool:
+    return bool(name) and bool(_HEADSET_RE.search(str(name)))
+
+
 def is_same_device(capture: dict[str, Any] | None, playback: dict[str, Any] | None) -> bool:
-    """True when the capture endpoint and playback endpoint are the same device."""
+    """True when the capture endpoint and playback endpoint would form a feedback loop.
+
+    This covers both the same physical device (``[Loopback]`` suffix ignored) and
+    the virtual-cable loop: capturing ``CABLE Output`` while playing TTS into
+    ``CABLE Input`` feeds the dub straight back into the capture path.
+    """
     if not capture or not playback:
         return False
     if capture.get("fake") or playback.get("fake"):
         return False
-    return normalize_device_name(capture.get("name")) == normalize_device_name(playback.get("name"))
+    capture_name = capture.get("name")
+    playback_name = playback.get("name")
+    if normalize_device_name(capture_name) == normalize_device_name(playback_name):
+        return True
+    return is_virtual_cable_capture(capture_name) and is_virtual_cable_playback(playback_name)
 
 
 def find_device(devices: list[dict[str, Any]], index: int | None) -> dict[str, Any] | None:

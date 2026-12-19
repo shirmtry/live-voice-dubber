@@ -1,12 +1,12 @@
-"""Audio capture threads.
+﻿"""Audio capture threads.
 
 Two capture sources share the same tiny interface:
 
-* :class:`LoopbackCapture` — real WASAPI loopback capture (PyAudioWPatch) in a
+* :class:`LoopbackCapture` â€” real WASAPI loopback capture (PyAudioWPatch) in a
   dedicated thread with a 512-frame callback that only pushes raw bytes onto a
   bounded queue. The thread loop resamples to 16 kHz mono float32 and feeds the
   VAD chunker.
-* :class:`FakeCapture` — developer / demo / test source that replays a WAV file
+* :class:`FakeCapture` â€” developer / demo / test source that replays a WAV file
   through the exact same resample -> VAD path (optionally at ``speed`` x).
 
 Both emit :class:`VADChunk` objects with stream-relative timing and expose
@@ -48,6 +48,9 @@ class BaseCapture(threading.Thread):
         self.open_error: BaseException | None = None
         self.stream_epoch: float = time.time()
         self.chunks_emitted = 0
+        self._vad_lock = threading.Lock()
+        self._pending_vad_config: dict[str, Any] | None = None
+        self.active_vad_params: dict[str, Any] = {}
 
     # ---- control ----
     def stop(self) -> None:
@@ -57,11 +60,47 @@ class BaseCapture(threading.Thread):
     def stopping(self) -> bool:
         return self._stop_event.is_set()
 
+    def apply_vad_config(self, config: dict[str, Any]) -> None:
+        """Thread-safe live reconfiguration of the VAD limits (latency profile switch)."""
+        with self._vad_lock:
+            self._vad_config = dict(config)
+            self._pending_vad_config = dict(config)
+
+    def _take_pending_vad_config(self) -> dict[str, Any] | None:
+        with self._vad_lock:
+            pending = self._pending_vad_config
+            self._pending_vad_config = None
+            return pending
+
+    def _apply_pending_vad(self, vad: VADChunker) -> None:
+        """Called from the capture loop: apply a queued VAD config without dropping audio."""
+        config = self._take_pending_vad_config()
+        if not config:
+            return
+        params = vad.update_limits(
+            silence_ms=config.get("silence_ms"),
+            max_chunk_ms=config.get("max_chunk_ms"),
+            min_chunk_ms=config.get("min_chunk_ms"),
+            silence_dbfs=config.get("silence_dbfs"),
+            smart_flush=config.get("smart_flush"),
+            smart_grace_ms=config.get("smart_grace_ms"),
+            smart_pause_dbfs=config.get("smart_pause_dbfs"),
+        )
+        self.active_vad_params = dict(params)
+        log.info(
+            "[vad] runtime reconfigured: silence=%dms max_chunk=%dms smart_flush=%s",
+            params["silence_ms"],
+            params["max_chunk_ms"],
+            params["smart_flush"],
+        )
+
     # ---- helpers used by subclasses ----
     def _make_vad(self) -> VADChunker:
         config = dict(self._vad_config)
         config.setdefault("sample_rate", TARGET_SAMPLE_RATE)
-        return make_vad(config)
+        vad = make_vad(config)
+        self.active_vad_params = vad.params()
+        return vad
 
     def _emit(self, chunk: VADChunk) -> None:
         self.chunks_emitted += 1
@@ -149,11 +188,20 @@ class LoopbackCapture(BaseCapture):
 
             resampler = StreamingResampler(in_rate=rate, channels=channels, out_rate=TARGET_SAMPLE_RATE)
             vad = self._make_vad()
+            idle_block = np.zeros(int(TARGET_SAMPLE_RATE * 0.05), dtype=np.float32)  # 50 ms of silence
 
             while not self._stop_event.is_set():
+                self._apply_pending_vad(vad)
                 try:
                     raw = self._raw_queue.get(timeout=0.05)
                 except queue.Empty:
+                    # WASAPI loopback can stop delivering callbacks when the endpoint goes
+                    # idle (nothing is playing). Treat that idle gap as silence so speech
+                    # buffered in the VAD still flushes at a natural pause instead of
+                    # waiting for the next sound.
+                    if vad.in_speech_chunk and not self._stop_event.is_set():
+                        for chunk in vad.feed(idle_block):
+                            self._emit(chunk)
                     continue
                 samples = resampler.process(raw)
                 if samples.size:
@@ -246,6 +294,24 @@ class FakeCapture(BaseCapture):
         self.block_samples = max(1, int(TARGET_SAMPLE_RATE * int(block_ms) / 1000))
         self.block_ms = int(block_ms)
 
+    def _emit_scaled(self, chunk: VADChunk) -> None:
+        """Emit a chunk; at accelerated replay speeds map stream time onto wall-clock pace.
+
+        ``duration_ms`` always stays the real audio duration. For ``speed == 1``
+        stream-relative and wall-clock time are identical (no scaling).
+        """
+        if self.speed == 1.0:
+            self._emit(chunk)
+            return
+        self._emit(
+            VADChunk(
+                samples=chunk.samples,
+                start_s=chunk.start_s / self.speed,
+                end_s=chunk.end_s / self.speed,
+                duration_ms=chunk.duration_ms,
+            )
+        )
+
     def run(self) -> None:
         try:
             samples, _rate = read_wav_mono(self.wav_path)
@@ -260,19 +326,28 @@ class FakeCapture(BaseCapture):
             )
             pos = 0
             while not self._stop_event.is_set():
+                self._apply_pending_vad(vad)
                 if pos >= samples.size:
-                    if not self.loop or samples.size == 0:
-                        break
-                    pos = 0
+                    if self.loop and samples.size > 0:
+                        pos = 0
+                    else:
+                        # End of file: flush what is buffered, then idle like a live
+                        # capture source until stop() (keeps live VAD reconfiguration working).
+                        for chunk in vad.flush():
+                            self._emit_scaled(chunk)
+                        while not self._stop_event.is_set():
+                            self._apply_pending_vad(vad)
+                            self._stop_event.wait(0.02)
+                        return
                 block = samples[pos : pos + self.block_samples]
                 pos += block.size
                 for chunk in vad.feed(block):
-                    self._emit(chunk)
+                    self._emit_scaled(chunk)
                 # Pace like a real capture source (scaled by `speed`).
                 if self.speed <= 100.0:
                     self._stop_event.wait(self.block_ms / 1000.0 / self.speed)
             for chunk in vad.flush():
-                self._emit(chunk)
+                self._emit_scaled(chunk)
         except BaseException as exc:  # noqa: BLE001
             self.open_error = exc
             log.exception("Fake capture failed")

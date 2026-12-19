@@ -6,11 +6,14 @@
   const PING_INTERVAL_MS = 20000;
   const WS_RETRY_START_MS = 1000;
   const WS_RETRY_MAX_MS = 30000;
-  const STATUS_POLL_MS = 5000;
+  const STATUS_POLL_MS = 2000;
   const MAX_DOM_CARDS = 400;
   const FEEDBACK_WARNING = '⚠️ Feedback loop risk — route TTS to a different device.';
   const FEEDBACK_FALLBACK_NOTE = 'Ducking fallback is active: source audio is lowered to 20% while TTS plays and restored afterwards.';
+  const ROUTING_BANNER_TEXT = '✅ Audio routed via Virtual Cable — you hear only Vietnamese';
   const HEADSET_RE = /headphone|earphone|headset|earbud|airpods|buds/i;
+  const VIRTUAL_CABLE_CAPTURE_RE = /cable output|vb-audio/i;
+  const VIRTUAL_CABLE_PLAYBACK_RE = /cable input|vb-audio/i;
 
   const $ = (id) => document.getElementById(id);
 
@@ -18,12 +21,21 @@
     wsIndicator: $('wsIndicator'),
     wsDot: $('wsDot'),
     wsText: $('wsText'),
+    duckingBadge: $('duckingBadge'),
+    duckingApp: $('duckingApp'),
     statusPill: $('statusPill'),
     statusDot: $('statusDot'),
     statusText: $('statusText'),
     keysBanner: $('keysBanner'),
+    selProfile: $('selProfile'),
+    profileHint: $('profileHint'),
+    btnYoutubeMode: $('btnYoutubeMode'),
     btnStart: $('btnStart'),
     btnStop: $('btnStop'),
+    statChunks: $('statChunks'),
+    statLatency: $('statLatency'),
+    statErrors: $('statErrors'),
+    statDropped: $('statDropped'),
     selSourceLang: $('selSourceLang'),
     selTargetLang: $('selTargetLang'),
     selVoice: $('selVoice'),
@@ -34,11 +46,11 @@
     btnRefreshDevices: $('btnRefreshDevices'),
     chkDucking: $('chkDucking'),
     chkInterrupt: $('chkInterrupt'),
+    routingBanner: $('routingBanner'),
     feedbackBanner: $('feedbackBanner'),
     duckFallbackNote: $('duckFallbackNote'),
     deviceMessages: $('deviceMessages'),
     statSubtitles: $('statSubtitles'),
-    statErrors: $('statErrors'),
     btnJumpLatest: $('btnJumpLatest'),
     stream: $('subtitleStream'),
     emptyState: $('emptyState'),
@@ -58,7 +70,11 @@
     starting: false,
     stopping: false,
     status: 'idle', // idle | running | error
-    subtitles: [],
+    subtitles: [], // records in display order (updated in place)
+    subtitleById: new Map(),
+    cardById: new Map(),
+    cardOrder: [],
+    pendingLatency: new Map(),
     autoScroll: true,
     ws: null,
     wsRetryMs: WS_RETRY_START_MS,
@@ -66,6 +82,7 @@
     pingTimer: null,
     statusPollTimer: null,
     errorCount: 0,
+    server: { chunks: 0, errors: 0, dropped: 0, avgLatencyMs: null, duckingActive: false, duckingApp: null },
     loadRetryTimer: null,
   };
 
@@ -92,6 +109,7 @@
         target_lang: els.selTargetLang.value,
         voice: els.selVoice.value,
         speed: Number(els.rngSpeed.value),
+        latency_profile: els.selProfile.value,
         ducking: !!els.chkDucking.checked,
         interrupt_mode: !!els.chkInterrupt.checked,
         capture_name: cap ? cap.name : '',
@@ -168,7 +186,7 @@
     node.addEventListener('click', remove);
   }
 
-  // ------------------------------------------------------------------ status pill / ws indicator
+  // ------------------------------------------------------------------ status pill / badges
   function setPill(status) {
     state.status = status;
     const dot = { idle: 'bg-zinc-500', running: 'bg-emerald-400 animate-pulse', error: 'bg-red-500' };
@@ -195,6 +213,17 @@
     els.wsText.textContent = conf.text;
   }
 
+  function setDuckingBadge(active, app) {
+    state.server.duckingActive = !!active;
+    state.server.duckingApp = active ? app || 'App' : null;
+    if (active) {
+      els.duckingApp.textContent = app || 'App';
+      els.duckingBadge.classList.remove('hidden');
+    } else {
+      els.duckingBadge.classList.add('hidden');
+    }
+  }
+
   // ------------------------------------------------------------------ device helpers
   function normalizeName(name) {
     return String(name || '')
@@ -205,10 +234,23 @@
       .trim();
   }
 
+  function isVirtualCableLoop(cap, play) {
+    return VIRTUAL_CABLE_CAPTURE_RE.test(cap.name || '') && VIRTUAL_CABLE_PLAYBACK_RE.test(play.name || '');
+  }
+
   function isSameDevice(cap, play) {
     if (!cap || !play) return false;
     if (cap.fake || play.fake) return false;
-    return normalizeName(cap.name) === normalizeName(play.name);
+    if (normalizeName(cap.name) === normalizeName(play.name)) return true;
+    // Playing TTS into a virtual cable input while capturing its output loops too.
+    return isVirtualCableLoop(cap, play);
+  }
+
+  function isVirtualCableRouting() {
+    const cap = selectedDevice('capture');
+    const play = selectedDevice('playback');
+    if (!cap || !play || cap.fake || play.fake) return false;
+    return VIRTUAL_CABLE_CAPTURE_RE.test(cap.name || '') && !VIRTUAL_CABLE_PLAYBACK_RE.test(play.name || '');
   }
 
   function selectedDevice(kind) {
@@ -296,6 +338,11 @@
     const same = isSameDevice(cap, play);
     const duckOk = !!(state.config && state.config.ducking_available && els.chkDucking.checked);
 
+    // Green banner when YouTube-Mode-style Virtual Cable routing is active.
+    const cableRouting = isVirtualCableRouting();
+    els.routingBanner.textContent = ROUTING_BANNER_TEXT;
+    els.routingBanner.classList.toggle('hidden', !cableRouting);
+
     els.feedbackBanner.classList.toggle('hidden', !same);
     if (same) {
       els.feedbackBanner.textContent = FEEDBACK_WARNING;
@@ -338,8 +385,14 @@
   }
 
   function updateStats() {
+    state.server.errors = Math.max(state.server.errors || 0, state.errorCount || 0);
+    els.statChunks.textContent = String(state.server.chunks || 0);
+    els.statErrors.textContent = String(state.server.errors || 0);
+    els.statDropped.textContent = String(state.server.dropped || 0);
+    const avg = state.server.avgLatencyMs;
+    els.statLatency.textContent =
+      avg === null || avg === undefined || Number.isNaN(Number(avg)) ? '—' : `${(Number(avg) / 1000).toFixed(1)}s`;
     els.statSubtitles.textContent = String(state.subtitles.length);
-    els.statErrors.textContent = String(state.errorCount);
   }
 
   // ------------------------------------------------------------------ config-driven UI
@@ -387,6 +440,47 @@
     }
   }
 
+  function currentProfile() {
+    const profiles = (state.config && state.config.latency_profiles) || [];
+    return profiles.find((p) => p.id === els.selProfile.value) || profiles[0] || null;
+  }
+
+  function populateProfiles() {
+    const cfg = state.config;
+    els.selProfile.innerHTML = '';
+    for (const profile of cfg.latency_profiles || []) {
+      const opt = document.createElement('option');
+      opt.value = profile.id;
+      opt.textContent = `${profile.label} — silence ${profile.vad_silence_ms} ms · max chunk ${profile.vad_max_chunk_ms} ms`;
+      opt.title = profile.description || '';
+      els.selProfile.appendChild(opt);
+    }
+    const defaults = cfg.defaults || {};
+    let selected = defaults.latency_profile || cfg.default_latency_profile || 'balanced';
+    if (saved.latency_profile && Array.from(els.selProfile.options).some((o) => o.value === saved.latency_profile)) {
+      selected = saved.latency_profile;
+    }
+    els.selProfile.value = selected;
+    updateProfileHint();
+  }
+
+  function updateProfileHint() {
+    const profile = currentProfile();
+    if (!profile) {
+      els.profileHint.textContent = '';
+      return;
+    }
+    const vad = (state.config && state.config.vad) || {};
+    const dbfs = vad.silence_dbfs !== undefined && vad.silence_dbfs !== null ? `${vad.silence_dbfs} dBFS` : '-40 dBFS';
+    const smart = cfgSmartFlushEnabled() ? 'on' : 'off';
+    els.profileHint.textContent = `Silence ${profile.vad_silence_ms} ms · Max chunk ${profile.vad_max_chunk_ms} ms · Threshold ${dbfs} · Smart flush ${smart}`;
+  }
+
+  function cfgSmartFlushEnabled() {
+    const vad = (state.config && state.config.vad) || {};
+    return vad.smart_flush !== false;
+  }
+
   function populateCheckboxes() {
     const defaults = state.config.defaults || {};
     const duckAvail = !!state.config.ducking_available;
@@ -401,7 +495,8 @@
     els.rngSpeed.max = String(speedCfg.max);
     els.rngSpeed.step = String(speedCfg.step);
     const candidate = Number(saved.speed);
-    const value = Number.isFinite(candidate) && candidate >= speedCfg.min && candidate <= speedCfg.max ? candidate : speedCfg.default;
+    const value =
+      Number.isFinite(candidate) && candidate >= speedCfg.min && candidate <= speedCfg.max ? candidate : speedCfg.default;
     els.rngSpeed.value = String(value);
     updateSpeedLabel();
   }
@@ -450,6 +545,7 @@
     state.config = cfg;
     populateLanguages();
     populateVoices();
+    populateProfiles();
     populateCheckboxes();
     populateSpeed();
     renderKeysBanner();
@@ -460,8 +556,12 @@
     if (!status || typeof status !== 'object') return;
     const serverRunning = !!status.running;
     state.running = serverRunning;
-    if (typeof status.errors === 'number') {
-      state.errorCount = Math.max(state.errorCount, status.errors);
+    if (typeof status.chunks_processed === 'number') state.server.chunks = status.chunks_processed;
+    if (typeof status.errors === 'number') state.server.errors = Math.max(state.server.errors || 0, status.errors);
+    if (typeof status.dropped_chunks === 'number') state.server.dropped = status.dropped_chunks;
+    if (status.avg_latency_ms !== undefined) state.server.avgLatencyMs = status.avg_latency_ms;
+    if (status.ducking_active !== undefined) {
+      setDuckingBadge(!!status.ducking_active, status.ducking_app || null);
     }
     if (serverRunning) {
       setPill('running');
@@ -518,65 +618,194 @@
     return Number.isFinite(seconds) && seconds > 0 ? `${seconds.toFixed(1)}s` : '';
   }
 
+  function formatLatency(ms) {
+    const seconds = Number(ms) / 1000;
+    return Number.isFinite(seconds) && seconds >= 0 ? `(${seconds.toFixed(1)}s)` : '';
+  }
+
   function scrollToBottom() {
     els.stream.scrollTop = els.stream.scrollHeight;
     els.btnJumpLatest.classList.add('hidden');
   }
 
-  function addSubtitle(sub) {
-    state.subtitles.push(sub);
+  function renderTranslation(card, record, animate) {
+    const slot = card.querySelector('[data-role="translated"]');
+    if (!slot) return;
+    if (record.translated) {
+      if (slot.dataset.filled === '1' && slot.textContent === record.translated) return;
+      slot.textContent = record.translated;
+      slot.dataset.filled = '1';
+      if (animate) {
+        slot.classList.remove('fill-in');
+        void slot.offsetWidth; // restart the fill-in animation
+        slot.classList.add('fill-in');
+      }
+    } else {
+      slot.dataset.filled = '0';
+      slot.innerHTML = '';
+      const dots = document.createElement('span');
+      dots.className = 'inline-flex items-center gap-1 text-base font-normal text-zinc-500';
+      dots.setAttribute('aria-label', 'Translating');
+      dots.title = 'Waiting for translation…';
+      const pulse = document.createElement('span');
+      pulse.className = 'animate-pulse tracking-[0.3em]';
+      pulse.textContent = '•••';
+      dots.appendChild(pulse);
+      slot.appendChild(dots);
+    }
+  }
+
+  function setLatencyBadge(card, latencyMs) {
+    const badge = card.querySelector('[data-role="latency"]');
+    if (!badge) return;
+    const text = formatLatency(latencyMs);
+    if (!text) return;
+    badge.textContent = text;
+    badge.classList.remove('hidden');
+  }
+
+  function createCard(record) {
     els.emptyState.classList.add('hidden');
 
     const card = document.createElement('article');
     card.className = 'rounded-xl border border-zinc-800 bg-zinc-900/70 p-3 shadow-sm';
+    card.dataset.id = String(record.id);
 
     const meta = document.createElement('div');
     meta.className = 'flex flex-wrap items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-zinc-500';
 
     const time = document.createElement('span');
     time.className = 'font-mono normal-case text-zinc-400';
-    time.textContent = `[${formatClock(sub.ts)}]`;
+    time.dataset.role = 'time';
+    time.textContent = `[${formatClock(record.ts)}]`;
+
+    const latency = document.createElement('span');
+    latency.dataset.role = 'latency';
+    latency.className = 'hidden font-mono normal-case text-zinc-500';
+    latency.title = 'Latency: chunk end → TTS playback start';
 
     const lang = document.createElement('span');
+    lang.dataset.role = 'lang';
     lang.className = 'rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-400';
-    lang.textContent = `${sub.lang_src || '?'} → ${sub.lang_tgt || '?'}`;
+    lang.textContent = `${record.lang_src || '?'} → ${record.lang_tgt || '?'}`;
 
-    meta.append(time, lang);
-    const durText = formatDuration(sub.duration_ms);
-    if (durText) {
-      const dur = document.createElement('span');
-      dur.className = 'rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-500';
-      dur.textContent = durText;
-      meta.appendChild(dur);
-    }
+    const dur = document.createElement('span');
+    dur.dataset.role = 'duration';
+    dur.className = 'rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-500';
+    dur.textContent = formatDuration(record.duration_ms);
+
+    meta.append(time, latency, lang);
+    if (dur.textContent) meta.appendChild(dur);
 
     const original = document.createElement('p');
     original.className = 'mt-1.5 break-words text-sm text-zinc-400';
-    original.textContent = sub.original || '';
+    original.dataset.role = 'original';
+    original.textContent = record.original || '';
 
     const translated = document.createElement('p');
     translated.className = 'mt-1 break-words text-lg font-medium leading-snug text-zinc-100';
-    translated.textContent = sub.translated || '';
+    translated.dataset.role = 'translated';
 
     card.append(meta, original, translated);
     els.stream.appendChild(card);
+    state.cardById.set(record.id, card);
+    state.cardOrder.push(record.id);
 
-    const cards = els.stream.querySelectorAll('article');
-    if (cards.length > MAX_DOM_CARDS) {
-      cards[0].remove();
+    renderTranslation(card, record, false);
+    const pending = state.pendingLatency.get(record.id);
+    if (pending !== undefined) {
+      state.pendingLatency.delete(record.id);
+      setLatencyBadge(card, pending);
+    }
+
+    while (state.cardOrder.length > MAX_DOM_CARDS) {
+      const oldId = state.cardOrder.shift();
+      const oldCard = state.cardById.get(oldId);
+      if (oldCard) oldCard.remove();
+      state.cardById.delete(oldId);
+    }
+  }
+
+  function updateCard(record, animate) {
+    const card = state.cardById.get(record.id);
+    if (!card) return;
+    const time = card.querySelector('[data-role="time"]');
+    if (time && record.ts) time.textContent = `[${formatClock(record.ts)}]`;
+    const original = card.querySelector('[data-role="original"]');
+    if (original && record.original) original.textContent = record.original;
+    const lang = card.querySelector('[data-role="lang"]');
+    if (lang) lang.textContent = `${record.lang_src || '?'} → ${record.lang_tgt || '?'}`;
+    const dur = card.querySelector('[data-role="duration"]');
+    if (dur) dur.textContent = formatDuration(record.duration_ms);
+    renderTranslation(card, record, animate);
+  }
+
+  function handleSubtitleMessage(sub) {
+    if (sub.id === undefined || sub.id === null) return;
+    const id = sub.id;
+    const isUpdate = sub.update === true;
+    let record = state.subtitleById.get(id) || null;
+
+    if (!record) {
+      record = {
+        id,
+        ts: sub.ts,
+        original: sub.original || '',
+        translated: sub.translated || '',
+        lang_src: sub.lang_src || '',
+        lang_tgt: sub.lang_tgt || '',
+        duration_ms: sub.duration_ms || 0,
+        latency_ms: sub.latency_ms,
+      };
+      state.subtitleById.set(id, record);
+      state.subtitles.push(record);
+      createCard(record);
+    } else {
+      if (sub.ts) record.ts = sub.ts;
+      if (sub.original) record.original = sub.original;
+      if (sub.translated) record.translated = sub.translated;
+      if (sub.lang_src) record.lang_src = sub.lang_src;
+      if (sub.lang_tgt) record.lang_tgt = sub.lang_tgt;
+      if (sub.duration_ms !== undefined && sub.duration_ms !== null) record.duration_ms = sub.duration_ms;
+      updateCard(record, isUpdate);
     }
 
     updateStats();
     if (state.autoScroll) {
       scrollToBottom();
-    } else {
+    } else if (!isUpdate) {
       els.btnJumpLatest.classList.remove('hidden');
     }
   }
 
+  function handleLatencyMessage(msg) {
+    if (msg.id === undefined || msg.id === null) return;
+    const latencyMs = Number(msg.latency_ms);
+    if (!Number.isFinite(latencyMs)) return;
+    const record = state.subtitleById.get(msg.id);
+    if (record) {
+      record.latency_ms = latencyMs;
+      record.total_ms = msg.total_ms;
+      record.stt_ms = msg.stt_ms;
+      record.translate_ms = msg.translate_ms;
+      record.tts_ms = msg.tts_ms;
+    }
+    const card = state.cardById.get(msg.id);
+    if (card) setLatencyBadge(card, latencyMs);
+    else state.pendingLatency.set(msg.id, latencyMs);
+  }
+
   function clearSubtitles() {
     state.subtitles = [];
+    state.subtitleById.clear();
+    state.cardById.clear();
+    state.cardOrder = [];
+    state.pendingLatency.clear();
     state.errorCount = 0;
+    state.server.chunks = 0;
+    state.server.errors = 0;
+    state.server.dropped = 0;
+    state.server.avgLatencyMs = null;
     state.autoScroll = true;
     els.stream.querySelectorAll('article').forEach((node) => node.remove());
     els.emptyState.classList.remove('hidden');
@@ -587,15 +816,26 @@
   // ------------------------------------------------------------------ WebSocket
   function handleWsMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'subtitle') {
-      addSubtitle(msg);
-    } else if (msg.type === 'error') {
-      state.errorCount += 1;
-      updateStats();
-      toast(msg.message || 'Pipeline error', 'error');
-      if (!state.running) setPill('error');
+    switch (msg.type) {
+      case 'subtitle':
+        handleSubtitleMessage(msg);
+        break;
+      case 'latency':
+        handleLatencyMessage(msg);
+        break;
+      case 'ducking':
+        setDuckingBadge(!!msg.active, msg.app || null);
+        break;
+      case 'error':
+        state.errorCount += 1;
+        state.server.errors = Math.max(state.server.errors || 0, state.errorCount);
+        updateStats();
+        toast(msg.message || 'Pipeline error', 'error');
+        if (!state.running) setPill('error');
+        break;
+      default:
+        break; // {"type":"pong"} — keepalive ack, nothing to do
     }
-    // {"type":"pong"} — keepalive ack, nothing to do
   }
 
   function startPing(ws) {
@@ -677,6 +917,74 @@
     };
   }
 
+  // ------------------------------------------------------------------ YouTube Mode
+  function applyYoutubePlan(plan) {
+    const setSelectValue = (select, value) => {
+      if (value === null || value === undefined) return false;
+      const str = String(value);
+      if (!Array.from(select.options).some((o) => o.value === str)) return false;
+      select.value = str;
+      return true;
+    };
+    if (!setSelectValue(els.selSourceLang, plan.source_lang)) return false;
+    if (!setSelectValue(els.selTargetLang, plan.target_lang)) return false;
+    if (!setSelectValue(els.selVoice, plan.voice)) return false;
+    if (!setSelectValue(els.selProfile, plan.latency_profile)) return false;
+    const speed = Number(plan.speed);
+    if (Number.isFinite(speed)) els.rngSpeed.value = String(speed);
+    updateSpeedLabel();
+    updateProfileHint();
+    els.chkInterrupt.checked = plan.interrupt_mode !== false;
+    const duckAvail = !!(state.config && state.config.ducking_available);
+    els.chkDucking.disabled = !duckAvail;
+    els.chkDucking.checked = !!plan.ducking && duckAvail;
+    if (!setSelectValue(els.selCapture, plan.capture_device)) return false;
+    if (!setSelectValue(els.selPlayback, plan.playback_device)) return false;
+    saveSettings();
+    updateUiState();
+    return true;
+  }
+
+  async function activateYoutubeMode() {
+    if (state.running || state.starting) {
+      toast('Stop dubbing before switching to YouTube Mode.', 'info');
+      return;
+    }
+    try {
+      const plan = await fetchJSON('/api/youtube-mode', { method: 'GET', cache: 'no-store' });
+      let applied = applyYoutubePlan(plan);
+      if (!applied) {
+        await loadDevices({ manual: false });
+        applied = applyYoutubePlan(plan);
+      }
+      if (!applied) throw new Error('Device list changed — refresh devices and try again.');
+      toast(plan.toast, plan.virtual_cable ? 'success' : 'info', 6500);
+      if (!plan.virtual_cable && !plan.ducking_available) {
+        toast('Ducking unavailable (DUCKING_MODE=none) — playing TTS on a separate output device instead.', 'info', 6500);
+      }
+    } catch (err) {
+      toast(err.message || 'YouTube Mode failed', 'error');
+    }
+  }
+
+  async function pushProfileIfRunning() {
+    if (!state.running) return;
+    const profileId = els.selProfile.value;
+    const profile = currentProfile();
+    try {
+      await fetchJSON('/api/profile', { method: 'POST', body: JSON.stringify({ profile: profileId }) });
+      if (profile) {
+        toast(
+          `Latency profile: ${profile.label} — silence ${profile.vad_silence_ms} ms, max chunk ${profile.vad_max_chunk_ms} ms`,
+          'info',
+          3200
+        );
+      }
+    } catch (err) {
+      toast(`Failed to apply latency profile: ${err.message}`, 'error');
+    }
+  }
+
   // ------------------------------------------------------------------ start / stop
   function buildPayload(cap, play) {
     return {
@@ -688,6 +996,7 @@
       playback_device: Number(play.index),
       ducking: !!els.chkDucking.checked,
       interrupt_mode: !!els.chkInterrupt.checked,
+      latency_profile: els.selProfile.value,
     };
   }
 
@@ -713,9 +1022,9 @@
       clearSubtitles();
       state.running = true;
       state.starting = false;
-      setPill('running');
+      if (res && res.status) applyStatus({ ...res.status, running: true });
+      else setPill('running');
       toast('Dubbing started', 'success');
-      applyStatus(res && res.status ? { ...res.status, running: true } : { running: true });
     } catch (err) {
       state.starting = false;
       state.running = false;
@@ -734,9 +1043,9 @@
     try {
       const res = await fetchJSON('/api/stop', { method: 'POST', body: '{}' });
       state.running = false;
-      setPill('idle');
       toast('Dubbing stopped', 'info');
-      applyStatus(res && res.status ? { ...res.status, running: false } : { running: false });
+      if (res && res.status) applyStatus({ ...res.status, running: false });
+      else setPill('idle');
     } catch (err) {
       setPill('error');
       toast(err.message || 'Failed to stop dubbing', 'error');
@@ -770,10 +1079,17 @@
       toast('No subtitles to copy yet', 'info');
       return;
     }
-    const text = state.subtitles.map((s) => s.translated || '').filter(Boolean).join('\n');
+    const text = state.subtitles
+      .map((s) => s.translated || '')
+      .filter(Boolean)
+      .join('\n');
+    if (!text) {
+      toast('Translations are still loading…', 'info');
+      return;
+    }
     try {
       await writeClipboard(text);
-      toast(`Copied ${state.subtitles.length} translated line(s) to clipboard`, 'success');
+      toast(`Copied ${text.split('\n').length} translated line(s) to clipboard`, 'success');
     } catch (err) {
       toast('Clipboard unavailable — use Download .txt instead', 'error');
     }
@@ -822,9 +1138,16 @@
 
   // ------------------------------------------------------------------ events
   function bindEvents() {
+    els.btnYoutubeMode.addEventListener('click', activateYoutubeMode);
     els.btnStart.addEventListener('click', startPipeline);
     els.btnStop.addEventListener('click', stopPipeline);
     els.btnRefreshDevices.addEventListener('click', () => loadDevices({ manual: true }));
+
+    els.selProfile.addEventListener('change', async () => {
+      updateProfileHint();
+      saveSettings();
+      await pushProfileIfRunning();
+    });
 
     els.rngSpeed.addEventListener('input', () => {
       updateSpeedLabel();

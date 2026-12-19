@@ -23,12 +23,15 @@ from app.constants import (
     DEFAULT_TARGET_LANG,
     DUCKING_UNAVAILABLE_MESSAGE,
     FEEDBACK_LOOP_MESSAGE,
+    LATENCY_PROFILES,
+    LATENCY_PROFILE_IDS,
     MAX_SPEED,
     MIN_SPEED,
     SOURCE_LANGUAGES,
     SUPPORTED_SOURCE_LANGS,
     SUPPORTED_TARGET_LANGS,
     TARGET_LANGUAGES,
+    get_latency_profile,
     normalize_lang,
     resolve_voice,
 )
@@ -38,11 +41,32 @@ from app.pipeline.orchestrator import (
     PipelineSession,
     utc_iso,
 )
+from app.routing import plan_youtube_mode
 from app.ws.manager import ConnectionManager
 
 log = logging.getLogger("app")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def configure_app_logging() -> None:
+    """Ensure application INFO logs (timings, VAD flush reasons, ducking) reach the console.
+
+    Uvicorn only configures its own loggers, so without this the ``app`` logger's
+    INFO records would be dropped. Skipped when a host (uvicorn --log-config,
+    pytest, another framework) already attached handlers to the root logger —
+    records then propagate there instead.
+    """
+    app_logger = logging.getLogger("app")
+    app_logger.setLevel(logging.INFO)
+    if app_logger.handlers or logging.getLogger().handlers:
+        return
+    handler = logging.StreamHandler()
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s", datefmt="%H:%M:%S")
+    )
+    app_logger.addHandler(handler)
 
 
 # --------------------------------------------------------------------------- request models
@@ -55,15 +79,20 @@ class StartRequest(BaseModel):
     playback_device: int
     ducking: bool = False
     interrupt_mode: bool = True
+    latency_profile: str | None = None
 
 
 class ExportRequest(BaseModel):
     format: Literal["txt", "srt", "json"]
 
 
+class ProfileRequest(BaseModel):
+    profile: str
+
+
 # --------------------------------------------------------------------------- runtime
 class DubberRuntime:
-    """Holds the active pipeline session, transcript and device enumeration cache."""
+    """Holds the active pipeline session, transcript, timings and device cache."""
 
     def __init__(
         self,
@@ -78,6 +107,8 @@ class DubberRuntime:
         )
         self.session: PipelineSession | None = None
         self.transcript: list[dict[str, Any]] = []
+        self.timings: list[dict[str, Any]] = []
+        self.latency_profile: str = settings.latency_profile
         self._lock = asyncio.Lock()
         self._devices_cache: tuple[float, dict[str, Any]] | None = None
         self._last_status: dict[str, Any] = {
@@ -88,13 +119,19 @@ class DubberRuntime:
             "dropped_chunks": 0,
             "skipped_chunks": 0,
             "subtitles": 0,
+            "avg_latency_ms": None,
+            "last_latency_ms": None,
+            "avg_total_ms": None,
+            "timings_count": 0,
+            "ducking_active": False,
+            "ducking_app": None,
         }
 
         # Injectable factories (used by the test-suite; None -> production defaults).
         self.stt_factory: Callable[[Any], Any] | None = None
         self.translator_factory: Callable[[Any], Any] | None = None
         self.tts_factory: Callable[[Any, Any, Any, Any], Any] | None = None
-        self.ducker_factory: Callable[[str, bool], Any] | None = None
+        self.ducker_factory: Callable[[Any, bool], Any] | None = None
 
     # ---- state ----
     @property
@@ -114,11 +151,13 @@ class DubberRuntime:
             if self.session is not None and self.session.running:
                 raise RuntimeError("Pipeline is already running.")
             self.transcript = []
+            self.timings = []
             session = PipelineSession(
                 cfg,
                 self.settings,
                 self.ws,
                 self.transcript,
+                timings=self.timings,
                 stt_factory=self.stt_factory,
                 translator_factory=self.translator_factory,
                 tts_factory=self.tts_factory,
@@ -126,6 +165,7 @@ class DubberRuntime:
             )
             await session.start()
             self.session = session
+            self.latency_profile = cfg.latency_profile
             self._devices_cache = None
             return session
 
@@ -142,7 +182,36 @@ class DubberRuntime:
             snapshot["running"] = False
             snapshot["uptime"] = 0.0
             snapshot["subtitles"] = len(self.transcript)
+            snapshot["timings_count"] = len(self.timings)
             self._last_status = snapshot
+
+    async def set_profile(self, profile_id: str) -> dict[str, Any]:
+        """Change the latency profile (also applies live to a running session)."""
+        profile = get_latency_profile(profile_id)
+        if profile is None:
+            raise ValueError(
+                f"Unknown latency profile: {profile_id!r}. Expected one of {sorted(LATENCY_PROFILE_IDS)}."
+            )
+        resolved = str(profile["id"])
+        async with self._lock:
+            self.latency_profile = resolved
+            session = self.session
+            if session is not None and session.running:
+                session.apply_profile(resolved)
+        return self.status()
+
+    def get_timings(self, limit: int = 5) -> dict[str, Any]:
+        """Return the last ``limit`` per-chunk stage timings plus running averages."""
+        items = self.timings[-limit:] if limit > 0 else []
+        latencies = [float(t["latency_ms"]) for t in self.timings if t.get("latency_ms") is not None]
+        totals = [float(t["total_ms"]) for t in self.timings if t.get("total_ms") is not None]
+        return {
+            "timings": [dict(t) for t in items],
+            "count": len(self.timings),
+            "avg_latency_ms": round(sum(latencies) / len(latencies), 1) if latencies else None,
+            "avg_total_ms": round(sum(totals) / len(totals), 1) if totals else None,
+            "latency_profile": self.latency_profile,
+        }
 
     async def shutdown(self) -> None:
         await self.stop()
@@ -156,6 +225,12 @@ class DubberRuntime:
             payload = dict(self._last_status)
             payload["running"] = False
             payload["uptime"] = 0.0
+            payload["latency_profile"] = self.latency_profile
+            payload["vad"] = self.settings.effective_vad_config(self.latency_profile)
+            payload["timings_count"] = len(self.timings)
+            if payload.get("ducking_active"):
+                payload["ducking_active"] = False
+                payload["ducking_app"] = None
         payload["subtitles"] = len(self.transcript)
         payload["ws_clients"] = self.ws.count
         return payload
@@ -163,6 +238,7 @@ class DubberRuntime:
 
 def build_public_config(settings: Settings) -> dict[str, Any]:
     """Config payload for the UI — never contains API keys."""
+    effective_vad = settings.effective_vad_config(settings.latency_profile)
     return {
         "app": APP_NAME,
         "version": APP_VERSION,
@@ -189,18 +265,27 @@ def build_public_config(settings: Settings) -> dict[str, Any]:
             "speed": DEFAULT_SPEED,
             "ducking": False,
             "interrupt_mode": True,
+            "latency_profile": settings.latency_profile,
         },
         "speed": {"min": MIN_SPEED, "max": MAX_SPEED, "step": 0.05, "default": DEFAULT_SPEED},
-        "vad": {
+        "latency_profiles": [dict(profile) for profile in LATENCY_PROFILES],
+        "default_latency_profile": settings.latency_profile,
+        "vad": effective_vad,
+        "vad_env": {
             "silence_dbfs": settings.vad_silence_dbfs,
             "silence_ms": settings.vad_silence_ms,
             "max_chunk_ms": settings.vad_max_chunk_ms,
             "min_chunk_ms": settings.vad_min_chunk_ms,
+            "smart_flush": settings.vad_smart_flush,
+            "smart_grace_ms": settings.vad_smart_grace_ms,
+            "smart_pause_dbfs": settings.vad_smart_pause_dbfs,
         },
         "max_pending_chunks": settings.max_pending_chunks,
         "tts_queue_max": settings.tts_queue_max,
         "ducking_mode": settings.ducking_mode,
         "ducking_available": settings.ducking_mode == "pycaw",
+        "ducking_level": settings.ducking_level,
+        "ducking_fade_ms": settings.ducking_fade_ms,
         "fake_capture_available": bool(settings.fake_capture_wav) and Path(settings.fake_capture_wav).is_file(),
     }
 
@@ -209,17 +294,19 @@ def build_public_config(settings: Settings) -> dict[str, Any]:
 def create_app(settings: Settings | None = None, runtime: DubberRuntime | None = None) -> FastAPI:
     settings = settings or get_settings()
     runtime = runtime or DubberRuntime(settings)
+    configure_app_logging()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        logging.getLogger("app").setLevel(logging.INFO)
+        configure_app_logging()
         log.info(
-            "%s %s starting — STT configured=%s, LLM configured=%s, ducking_mode=%s",
+            "%s %s starting — STT configured=%s, LLM configured=%s, ducking_mode=%s, profile=%s",
             APP_NAME,
             APP_VERSION,
             settings.stt_configured,
             settings.llm_configured,
             settings.ducking_mode,
+            settings.latency_profile,
         )
         app.state.runtime = runtime
         try:
@@ -262,6 +349,32 @@ def create_app(settings: Settings | None = None, runtime: DubberRuntime | None =
                 "ducking_available": settings.ducking_mode == "pycaw",
             }
 
+    # ---- presets / profiles / telemetry ----
+    @app.get("/api/youtube-mode")
+    async def api_youtube_mode() -> dict[str, Any]:
+        devices = runtime.get_devices(refresh=True)
+        try:
+            return plan_youtube_mode(devices, settings)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/profile")
+    async def api_profile(req: ProfileRequest) -> dict[str, Any]:
+        try:
+            status = await runtime.set_profile(req.profile)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "latency_profile": runtime.latency_profile,
+            "vad": status.get("vad"),
+            "status": status,
+        }
+
+    @app.get("/api/timings")
+    async def api_timings(limit: int = 5) -> dict[str, Any]:
+        return runtime.get_timings(limit=max(1, min(int(limit), 100)))
+
     # ---- pipeline control ----
     @app.post("/api/start")
     async def api_start(req: StartRequest) -> dict[str, Any]:
@@ -274,6 +387,15 @@ def create_app(settings: Settings | None = None, runtime: DubberRuntime | None =
         target_lang = normalize_lang(req.target_lang)
         if target_lang not in SUPPORTED_TARGET_LANGS:
             raise HTTPException(status_code=400, detail=f"Unsupported target language: {req.target_lang!r}")
+
+        requested_profile = req.latency_profile if req.latency_profile is not None else runtime.latency_profile
+        profile = get_latency_profile(requested_profile)
+        if profile is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown latency profile: {requested_profile!r}. "
+                f"Expected one of {sorted(LATENCY_PROFILE_IDS)}.",
+            )
 
         devices = runtime.get_devices(refresh=False)
         capture_devices = list(devices.get("capture") or [])
@@ -309,6 +431,7 @@ def create_app(settings: Settings | None = None, runtime: DubberRuntime | None =
             playback_device=int(playback["index"]),
             ducking=bool(req.ducking),
             interrupt_mode=bool(req.interrupt_mode),
+            latency_profile=str(profile["id"]),
         )
         try:
             await runtime.start(cfg)

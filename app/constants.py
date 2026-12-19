@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 APP_NAME = "Live Voice Dubber"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # ---- Audio format constants ----
 SOURCE_SAMPLE_RATE = 48000          # typical WASAPI loopback rate
@@ -55,11 +55,63 @@ DUCKING_UNAVAILABLE_MESSAGE = (
 FAKE_CAPTURE_INDEX = -1
 FAKE_CAPTURE_NAME = "Fake Capture (WAV demo)"
 
+# ---- Latency profiles (override VAD silence / max-chunk at runtime, no restart) ----
+LATENCY_PROFILES: list[dict[str, object]] = [
+    {
+        "id": "balanced",
+        "label": "Balanced",
+        "description": "Default — waits for clear pauses, best accuracy",
+        "vad_silence_ms": 500,
+        "vad_max_chunk_ms": 4000,
+    },
+    {
+        "id": "low-latency",
+        "label": "Low-latency",
+        "description": "Faster for continuous speech (~2 s behind the source)",
+        "vad_silence_ms": 300,
+        "vad_max_chunk_ms": 2500,
+    },
+    {
+        "id": "ultra-low",
+        "label": "Ultra-low",
+        "description": "Fastest response — more chunks, highest API usage",
+        "vad_silence_ms": 250,
+        "vad_max_chunk_ms": 1800,
+    },
+]
+LATENCY_PROFILE_IDS: set[str] = {str(p["id"]) for p in LATENCY_PROFILES}
+DEFAULT_LATENCY_PROFILE = "balanced"
+
+
+def get_latency_profile(profile_id: str | None) -> dict[str, object] | None:
+    """Return the latency profile dict for ``profile_id`` (or None if unknown)."""
+    key = (profile_id or "").strip().lower()
+    for profile in LATENCY_PROFILES:
+        if profile["id"] == key:
+            return profile
+    return None
+
+
+# ---- YouTube Mode preset ----
+YOUTUBE_MODE_SPEED = 1.15
+YOUTUBE_MODE_LATENCY_PROFILE = "low-latency"
+YOUTUBE_MODE_TOAST_CABLE = (
+    "🎬 YouTube Mode active — audio routed via Virtual Cable, you will hear only Vietnamese"
+)
+YOUTUBE_MODE_TOAST_FALLBACK = (
+    "YouTube Mode (no Virtual Cable) — English audio will duck to 20% while Vietnamese plays"
+)
+YOUTUBE_MODE_BANNER = "✅ Audio routed via Virtual Cable — you hear only Vietnamese"
+
 # ---- TTS ----
 MIN_SPEED = 0.8
 MAX_SPEED = 1.5
 DEFAULT_SPEED = 1.0
 DUCKING_LEVEL = 0.2
+DUCKING_FADE_MS = 100
+DUCKING_RESTORE_FADE_FACTOR = 1.5  # 100 ms down -> 150 ms back up
+SMART_FLUSH_GRACE_MS = 300
+SMART_FLUSH_PAUSE_DBFS = -35.0
 
 
 def normalize_lang(code: str | None) -> str | None:
@@ -103,3 +155,9 @@ def speed_to_rate(speed: float) -> str:
     """
     pct = int(round((float(speed) - 1.0) * 100))
     return f"{pct:+d}%"
+
+
+# ---- Device-name patterns (Virtual Cable / headset detection) ----
+VIRTUAL_CABLE_CAPTURE_PATTERN = r"cable output|vb-audio"
+VIRTUAL_CABLE_PLAYBACK_PATTERN = r"cable input|vb-audio"
+HEADSET_PATTERN = r"headphone|earphone|headset|earbud|airpods|buds"

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ log = logging.getLogger(__name__)
 SynthesizeFn = Callable[[str], Awaitable[tuple[np.ndarray, int]]]
 PlayFn = Callable[[np.ndarray, int, asyncio.Event], Awaitable[None]]
 ErrorFn = Callable[[str], None]
-PlayStartFn = Callable[[str], None]
+PlayStartFn = Callable[[str, dict[str, Any] | None, float], None]
 
 PLAYBACK_BLOCK_SECONDS = 0.05  # 50 ms writes -> responsive interruption
 
@@ -37,6 +38,7 @@ PLAYBACK_BLOCK_SECONDS = 0.05  # 50 ms writes -> responsive interruption
 class TTSItem:
     text: str
     seq: int
+    meta: dict[str, Any] | None = None
 
 
 class TTSPlayer:
@@ -62,7 +64,8 @@ class TTSPlayer:
         self._synthesize_fn: SynthesizeFn = synthesize or self._edge_synthesize
         self._play_fn: PlayFn = play or self._sd_play
         self._on_error = on_error
-        self._on_play_start = on_play_start
+        # Public (and settable after construction) so callers can hook playback start.
+        self.on_play_start: PlayStartFn | None = on_play_start
 
         self._pending: deque[TTSItem] = deque()
         self._worker: asyncio.Task[None] | None = None
@@ -85,14 +88,18 @@ class TTSPlayer:
         self._stopping = False
         self._idle.set()
 
-    def submit(self, text: str) -> None:
-        """Queue an utterance for synthesis + playback (non-blocking)."""
+    def submit(self, text: str, meta: dict[str, Any] | None = None) -> None:
+        """Queue an utterance for synthesis + playback (non-blocking).
+
+        ``meta`` is opaque caller data attached to the item and handed back to
+        ``on_play_start(text, meta, play_start_ts)`` when playback begins.
+        """
         cleaned = (text or "").strip()
         if not cleaned or self._stopping:
             return
         self._seq += 1
         self.submitted_count += 1
-        item = TTSItem(text=cleaned, seq=self._seq)
+        item = TTSItem(text=cleaned, seq=self._seq, meta=dict(meta) if meta else None)
         if self.interrupt_mode:
             # Newest wins: drop waiting items and interrupt whatever is in flight.
             self._pending.clear()
@@ -184,11 +191,11 @@ class TTSPlayer:
             except Exception as exc:  # noqa: BLE001 - ducking is non-fatal
                 log.warning("Ducking failed: %s", exc)
         try:
-            if self._on_play_start is not None:
+            if self.on_play_start is not None:
                 try:
-                    self._on_play_start(item.text)
+                    self.on_play_start(item.text, item.meta, time.time())
                 except Exception:  # pragma: no cover - defensive
-                    pass
+                    log.exception("TTS play-start callback failed")
             await self._play_fn(pcm, sample_rate, interrupt)
             if not interrupt.is_set():
                 self.played.append(item.text)

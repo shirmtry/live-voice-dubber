@@ -175,6 +175,28 @@ def wait_until(predicate, timeout: float = 3.0) -> bool:
     return predicate()
 
 
+def read_finalized_subtitle(ws, max_messages: int = 60):
+    """Consume WS messages until one subtitle is finalized (``update=true``).
+
+    Returns ``(first_msg, final_msg, seen_types)``: ``first_msg`` is the initial
+    emit for the same id (translated empty, emitted right after STT), and
+    ``final_msg`` is the translation update. Non-subtitle events (latency,
+    ducking, pong) are skipped.
+    """
+    first_by_id: dict[int, dict] = {}
+    seen: list[str] = []
+    for _ in range(max_messages):
+        msg = ws.receive_json()
+        seen.append(str(msg.get("type")))
+        if msg.get("type") != "subtitle":
+            continue
+        chunk_id = msg.get("id")
+        if msg.get("update") is True:
+            return first_by_id.get(chunk_id), msg, seen
+        first_by_id[chunk_id] = msg
+    raise AssertionError(f"no finalized subtitle within {max_messages} messages; seen={seen}")
+
+
 # --------------------------------------------------------------------------- tests
 def test_fake_capture_two_chunks_ws_tts_and_no_leaked_threads(two_chunk_wav) -> None:
     harness = Harness(two_chunk_wav, speed=100.0)
@@ -188,24 +210,39 @@ def test_fake_capture_two_chunks_ws_tts_and_no_leaked_threads(two_chunk_wav) -> 
             assert resp.json()["ok"] is True
             assert resp.json()["status"]["running"] is True
 
-            first = ws.receive_json()
-            second = ws.receive_json()
+            first1, final1, _seen1 = read_finalized_subtitle(ws)
+            first2, final2, _seen2 = read_finalized_subtitle(ws)
 
-            assert first["type"] == "subtitle"
-            assert first["id"] == 1
-            assert first["original"] == "hello number 1"
-            assert first["translated"] == "xin chào hello number 1"
-            assert first["lang_src"] == "en"
-            assert first["lang_tgt"] == "vi"
-            assert first["duration_ms"] == 1000
-            assert first["ts"].endswith("Z")
-            assert "T" in first["ts"]
+            # Two-phase streaming: original is emitted immediately with an empty translation...
+            assert first1 is not None and first2 is not None
+            assert first1.get("update") is not True
+            assert first1["type"] == "subtitle"
+            assert first1["id"] == 1
+            assert first1["original"] == "hello number 1"
+            assert first1["translated"] == ""
+            assert first1["lang_src"] == "en"
+            assert first1["lang_tgt"] == "vi"
+            assert first1["duration_ms"] == 1000
+            assert first1["ts"].endswith("Z")
+            assert "T" in first1["ts"]
 
-            assert second["type"] == "subtitle"
-            assert second["id"] == 2
-            assert second["original"] == "hello number 2"
-            assert second["translated"] == "xin chào hello number 2"
-            assert second["duration_ms"] == 1200
+            # ...then the same id is updated (update=true) once translation completes.
+            assert final1["type"] == "subtitle"
+            assert final1["update"] is True
+            assert final1["id"] == 1
+            assert final1["original"] == "hello number 1"
+            assert final1["translated"] == "xin chào hello number 1"
+            assert final1["lang_src"] == "en"
+            assert final1["lang_tgt"] == "vi"
+            assert final1["duration_ms"] == 1000
+
+            assert first2["id"] == 2 and first2["original"] == "hello number 2" and first2["translated"] == ""
+            assert final2["type"] == "subtitle"
+            assert final2["update"] is True
+            assert final2["id"] == 2
+            assert final2["original"] == "hello number 2"
+            assert final2["translated"] == "xin chào hello number 2"
+            assert final2["duration_ms"] == 1200
 
             # auto source language -> STT called without a language param
             assert harness.stt.calls == 2
@@ -256,15 +293,21 @@ def test_same_language_passes_through_without_translation(two_chunk_wav) -> None
             resp = client.post("/api/start", json=harness.start_payload(target_lang="en"))
             assert resp.status_code == 200, resp.text
 
-            first = ws.receive_json()
-            second = ws.receive_json()
+            first, final, _seen = read_finalized_subtitle(ws)
+            second, final2, _seen2 = read_finalized_subtitle(ws)
 
             # Detected language "en" == target "en": both slots are still emitted, no LLM call.
+            assert first is not None and first["id"] == 1
             assert first["original"] == "hello number 1"
-            assert first["translated"] == "hello number 1"
-            assert first["lang_src"] == "en" and first["lang_tgt"] == "en"
+            assert first["translated"] == ""
+            assert final["update"] is True and final["id"] == 1
+            assert final["original"] == "hello number 1"
+            assert final["translated"] == "hello number 1"
+            assert final["lang_src"] == "en" and final["lang_tgt"] == "en"
             assert second["original"] == "hello number 2"
-            assert second["translated"] == "hello number 2"
+            assert final2["update"] is True and final2["id"] == 2
+            assert final2["original"] == "hello number 2"
+            assert final2["translated"] == "hello number 2"
             assert harness.translator.calls == []
 
             assert wait_until(lambda: len(harness.players) == 1 and len(harness.players[0].played) == 2)
